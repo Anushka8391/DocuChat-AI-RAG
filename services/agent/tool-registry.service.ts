@@ -2,7 +2,7 @@ import { tool } from "@langchain/core/tools";
 import { z } from "zod";
 
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
-import { getErrorMessage } from "@/lib/utils";
+import { logError } from "@/lib/utils";
 import { ragService } from "@/services/rag/rag.service";
 import type { RagMatch, UploadedFileMetadata } from "@/types";
 
@@ -83,15 +83,22 @@ type UploadedFileRow = {
   storage_path: string;
 };
 
+// Errors with a message that is safe to show; anything else is replaced.
+class ToolError extends Error {}
+
+function toolErrorMessage(error: unknown) {
+  return error instanceof ToolError ? error.message : "The tool could not complete the request.";
+}
+
 function sanitizeExpression(expression: string) {
   const normalized = expression.replace(/\s+/g, "");
 
   if (!normalized) {
-    throw new Error("Provide a math expression to evaluate.");
+    throw new ToolError("Provide a math expression to evaluate.");
   }
 
   if (!/^[0-9+\-*/().%]+$/.test(normalized)) {
-    throw new Error(
+    throw new ToolError(
       "Calculator supports only numbers, parentheses, and the + - * / % operators.",
     );
   }
@@ -104,7 +111,7 @@ function evaluateExpression(expression: string) {
   const result = Function(`"use strict"; return (${safeExpression});`)() as unknown;
 
   if (typeof result !== "number" || Number.isNaN(result) || !Number.isFinite(result)) {
-    throw new Error("The calculator could not evaluate that expression.");
+    throw new ToolError("The calculator could not evaluate that expression.");
   }
 
   return result;
@@ -155,7 +162,7 @@ async function lookupWeather(location: string) {
   const place = geocoding.results?.[0];
 
   if (!place) {
-    throw new Error(`I could not find weather data for \"${location}\".`);
+    throw new ToolError(`I could not find weather data for \"${location}\".`);
   }
 
   const forecast = await fetchJson<OpenMeteoForecastResponse>(
@@ -166,7 +173,7 @@ async function lookupWeather(location: string) {
   const daily = forecast.daily;
 
   if (!current || !daily) {
-    throw new Error("Weather data is unavailable right now.");
+    throw new ToolError("Weather data is unavailable right now.");
   }
 
   return {
@@ -223,22 +230,10 @@ async function resolveAttachedFileForUser(userId: string, fileId: string) {
     .eq("id", fileId)
     .eq("user_id", userId);
 
-  console.error("[tool-registry.resolveAttachedFileForUser] query", {
-    table: "public.uploaded_files",
-    select: "id, user_id, file_name, bucket_name, storage_path",
-    filters: { id: fileId, user_id: userId },
-  });
-
   const { data, error } = await query.maybeSingle<UploadedFileRow>();
 
-  console.error("[tool-registry.resolveAttachedFileForUser] result", {
-    table: "public.uploaded_files",
-    returnedRow: data ?? null,
-    error: error ?? null,
-  });
-
   if (error || !data) {
-    throw error ?? new Error(`No uploaded_files row found for fileId ${fileId} and userId ${userId}.`);
+    throw error ?? new ToolError("The requested file was not found.");
   }
 
   const { data: indexedDocuments, error: documentsError } = await admin
@@ -247,19 +242,12 @@ async function resolveAttachedFileForUser(userId: string, fileId: string) {
     .eq("metadata->>fileId", fileId)
     .limit(20);
 
-  console.error("[tool-registry.resolveAttachedFileForUser] documents lookup", {
-    table: "public.documents",
-    filters: { fileId },
-    returnedRows: indexedDocuments ?? [],
-    error: documentsError ?? null,
-  });
-
   if (documentsError) {
     throw documentsError;
   }
 
   if (!indexedDocuments?.length) {
-    throw new Error(`No indexed documents exist yet for fileId ${fileId}. Wait for indexing to finish before retrieval.`);
+    throw new ToolError("This file is not indexed yet. Wait for indexing to finish before retrieval.");
   }
 
   return {
@@ -277,30 +265,6 @@ export function createAgentTools(context: AgentToolContext) {
       const contextFileId = context.attachedFile?.id;
       const requestedFileId = typeof fileId === "string" ? fileId.trim() : undefined;
       const effectiveFileId = contextFileId ?? requestedFileId;
-
-      console.error("[tool-registry.retrieval_search] incoming ids", {
-        userId: context.userId,
-        requestedFileId: requestedFileId ?? null,
-        contextFileId: contextFileId ?? null,
-        effectiveFileId: effectiveFileId ?? null,
-        query,
-      });
-
-      if (requestedFileId && contextFileId && requestedFileId !== contextFileId) {
-        console.error("[tool-registry.retrieval_search] fileId mismatch, preferring attached file id", {
-          requestedFileId,
-          contextFileId,
-          effectiveFileId,
-        });
-      }
-
-      if (requestedFileId && !/^([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i.test(requestedFileId)) {
-        console.error("[tool-registry.retrieval_search] invalid model-supplied fileId", {
-          requestedFileId,
-          contextFileId: contextFileId ?? null,
-          query,
-        });
-      }
 
       try {
         if (effectiveFileId) {
@@ -339,17 +303,13 @@ export function createAgentTools(context: AgentToolContext) {
           matches: formatMatches(matches),
         });
       } catch (error) {
-        console.error("[tool-registry.retrieval_search] failed", error, {
-          userId: context.userId,
-          fileId: effectiveFileId ?? null,
-          query,
-        });
+        logError("tool-registry.retrieval_search", error);
 
         return JSON.stringify({
           query,
           fileId: effectiveFileId ?? null,
           matches: [],
-          error: getErrorMessage(error),
+          error: toolErrorMessage(error),
         });
       }
     },
@@ -378,7 +338,7 @@ export function createAgentTools(context: AgentToolContext) {
       } catch (error) {
         return JSON.stringify({
           expression,
-          error: getErrorMessage(error),
+          error: toolErrorMessage(error),
         });
       }
     },
@@ -403,7 +363,7 @@ export function createAgentTools(context: AgentToolContext) {
         return JSON.stringify(getCurrentDateTime(timeZone));
       } catch (error) {
         return JSON.stringify({
-          error: getErrorMessage(error),
+          error: toolErrorMessage(error),
         });
       }
     },
@@ -431,7 +391,7 @@ export function createAgentTools(context: AgentToolContext) {
       } catch (error) {
         return JSON.stringify({
           location,
-          error: getErrorMessage(error),
+          error: toolErrorMessage(error),
         });
       }
     },

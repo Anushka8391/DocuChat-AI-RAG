@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-import { getErrorMessage } from "@/lib/utils";
+import { logError } from "@/lib/utils";
 import { getUserSystemPrompt, saveUserSystemPrompt } from "@/services/auth/profile.service";
 import type { ApiError, SystemPromptResponse } from "@/types";
 
@@ -52,9 +52,10 @@ export async function GET() {
 
     return NextResponse.json(payload, { status: 200 });
   } catch (error) {
+    logError("settings.systemPrompt.get", error);
+
     const payload: ApiError = {
       error: "Unable to load custom instructions.",
-      details: getErrorMessage(error),
     };
 
     return NextResponse.json(payload, { status: 500 });
@@ -95,9 +96,11 @@ export async function PUT(request: Request) {
 
     return NextResponse.json(payload, { status: 200 });
   } catch (error) {
+    logError("settings.systemPrompt.put", error);
+
     const details = isMissingSystemPromptSchemaError(error as { code?: string; message?: string })
       ? "Run the `supabase/migrations/20260411_add_system_prompt_to_profiles.sql` migration, then save again."
-      : getErrorMessage(error);
+      : "Please try again.";
 
     const payload: ApiError = {
       error: "Unable to save custom instructions.",

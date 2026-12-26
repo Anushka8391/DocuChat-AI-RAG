@@ -3,10 +3,11 @@ import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-import { getErrorMessage, logError } from "@/lib/utils";
+import { logError } from "@/lib/utils";
 import { isChatRequestBody } from "@/lib/validators/chat";
 import {
   chatPersistenceService,
+  ConversationAccessError,
   isMissingChatPersistenceTableError,
 } from "@/services/chat/chat-persistence.service";
 import { chatService } from "@/services/chat/chat.service";
@@ -23,7 +24,8 @@ function buildWarningMessage(error: unknown) {
     return "Run `supabase/migrations/20260411_create_chat_history.sql` to store conversations and messages in the database.";
   }
 
-  return `Message persistence warning: ${getErrorMessage(error)}`;
+  logError("chat-api.persistence", error);
+  return "This message could not be saved to your chat history.";
 }
 
 function toSseEvent(event: string, payload: unknown) {
@@ -63,25 +65,10 @@ export async function POST(request: Request) {
 
     const body: unknown = await request.json();
 
-    console.error("[api/chat POST] incoming request", {
-      hasMessages: typeof body === "object" && body !== null && Array.isArray((body as { messages?: unknown }).messages),
-      conversationId: typeof body === "object" && body !== null ? (body as { conversationId?: unknown }).conversationId ?? null : null,
-      attachedFileId:
-        typeof body === "object" && body !== null && typeof (body as { attachedFile?: { id?: unknown } }).attachedFile?.id === "string"
-          ? (body as { attachedFile: { id: string } }).attachedFile.id
-          : null,
-      attachedFileIds:
-        typeof body === "object" && body !== null && Array.isArray((body as { attachedFiles?: unknown }).attachedFiles)
-          ? ((body as { attachedFiles: Array<{ id?: unknown }> }).attachedFiles)
-              .map((attachment) => (typeof attachment?.id === "string" ? attachment.id : null))
-              .filter((id): id is string => Boolean(id))
-          : [],
-    });
-
     if (!isChatRequestBody(body)) {
       const error: ApiError = {
         error: "Invalid chat payload.",
-        details: "Expected a `message` string or a `messages` array.",
+        details: "Expected a `message` string or a `messages` array, a UUID `conversationId` and a supported `model`.",
       };
 
       return NextResponse.json(error, { status: 400 });
@@ -100,12 +87,6 @@ export async function POST(request: Request) {
         ];
 
     const latestUserMessage = getLatestUserMessage(normalizedMessages);
-
-    console.error("[api/chat POST] normalized request state", {
-      latestUserMessageId: latestUserMessage?.id ?? null,
-      latestUserMessageAttachments: latestUserMessage?.attachments ?? [],
-      messageCount: normalizedMessages.length,
-    });
 
     if (!latestUserMessage) {
       const error: ApiError = {
@@ -126,11 +107,20 @@ export async function POST(request: Request) {
         title: chatPersistenceService.createTitleFromMessage(latestUserMessage.content),
       });
     } catch (error) {
+      if (error instanceof ConversationAccessError) {
+        const payload: ApiError = { error: "Conversation not found." };
+
+        return NextResponse.json(payload, { status: 404 });
+      }
+
       warnings.push(buildWarningMessage(error));
     }
 
+    // Without a confirmed owner, nothing is written to the conversation.
+    const canPersist = warnings.length === 0;
+
     try {
-      await chatPersistenceService.storeMessage({
+      if (canPersist) await chatPersistenceService.storeMessage({
         conversationId,
         userId: user.id,
         message: latestUserMessage,
@@ -160,21 +150,13 @@ export async function POST(request: Request) {
               userId: user.id,
             });
 
-            console.error("[api/chat POST] chatService.createReply response", {
-              conversationId: response.conversationId,
-              replyId: response.reply.id,
-              replyAttachments: response.reply.attachments ?? [],
-              agentFileId: response.agent?.sources ?? [],
-              warnings: response.warnings ?? [],
-            });
-
             const finalPayload: ChatResponseBody = {
               ...response,
               warnings,
             };
 
             try {
-              await chatPersistenceService.storeMessage({
+              if (canPersist) await chatPersistenceService.storeMessage({
                 conversationId,
                 userId: user.id,
                 message: finalPayload.reply,
@@ -201,7 +183,6 @@ export async function POST(request: Request) {
             logError("chat-api.stream", error, { conversationId });
             pushEvent("error", {
               error: "Unable to process the chat request.",
-              details: getErrorMessage(error),
               conversationId,
             });
           } finally {
@@ -220,10 +201,9 @@ export async function POST(request: Request) {
       },
     });
   } catch (error) {
-    const payload: ApiError = {
-      error: "Unable to process the chat request.",
-      details: getErrorMessage(error),
-    };
+    logError("chat-api.post", error);
+
+    const payload: ApiError = { error: "Unable to process the chat request." };
 
     return NextResponse.json(payload, { status: 500 });
   }

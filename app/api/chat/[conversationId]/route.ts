@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-import { getErrorMessage } from "@/lib/utils";
+import { logError } from "@/lib/utils";
 import {
   chatPersistenceService,
   isMissingChatPersistenceTableError,
@@ -54,9 +54,10 @@ export async function GET(
       throw error;
     }
   } catch (error) {
+    logError("chat-api.conversation", error);
+
     const payload: ApiError = {
       error: "Unable to load the conversation.",
-      details: getErrorMessage(error),
     };
 
     return NextResponse.json(payload, { status: 500 });

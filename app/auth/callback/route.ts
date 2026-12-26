@@ -1,20 +1,14 @@
 import { NextResponse } from "next/server";
 
+import { getSafeRedirectUrl } from "@/lib/safe-redirect";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { logError } from "@/lib/utils";
 import { upsertUserProfile } from "@/services/auth/profile.service";
-
-function getSafeNextPath(next: string | null) {
-  if (!next || !next.startsWith("/")) {
-    return "/chat";
-  }
-
-  return next;
-}
 
 export async function GET(request: Request) {
   const url = new URL(request.url);
   const code = url.searchParams.get("code");
-  const next = getSafeNextPath(url.searchParams.get("next"));
+  const redirectUrl = getSafeRedirectUrl(url.searchParams.get("next"), url.origin);
 
   if (!code) {
     return NextResponse.redirect(new URL("/login?error=missing_code", url.origin));
@@ -30,8 +24,8 @@ export async function GET(request: Request) {
   try {
     await upsertUserProfile(data.user);
   } catch (profileError) {
-    console.warn("Profile sync skipped during auth callback.", profileError);
+    logError("auth.callback.profileSync", profileError);
   }
 
-  return NextResponse.redirect(new URL(next, url.origin));
+  return NextResponse.redirect(redirectUrl);
 }

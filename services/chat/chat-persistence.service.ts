@@ -32,20 +32,21 @@ function buildConversationTitle(message: string) {
 }
 
 export function isMissingChatPersistenceTableError(error: unknown) {
-  if (!error || typeof error !== "object") {
-    return false;
-  }
+  const code = (error as { code?: unknown } | null)?.code;
 
-  const candidate = error as { code?: string; message?: string };
-
-  return (
-    candidate.code === "PGRST205" ||
-    candidate.message?.includes(CONVERSATIONS_TABLE) ||
-    candidate.message?.includes(MESSAGES_TABLE) ||
-    candidate.message?.includes("schema cache") ||
-    false
-  );
+  // PostgREST "table not found in schema cache" and Postgres "undefined_table".
+  return code === "PGRST205" || code === "42P01";
 }
+
+/** The conversation exists and belongs to someone else. */
+export class ConversationAccessError extends Error {
+  constructor() {
+    super("Conversation not found.");
+    this.name = "ConversationAccessError";
+  }
+}
+
+const UNIQUE_VIOLATION = "23505";
 
 class ChatPersistenceService {
   async ensureConversation(input: {
@@ -56,18 +57,43 @@ class ChatPersistenceService {
     const admin = createSupabaseAdminClient();
     const conversationId = input.conversationId ?? randomUUID();
 
-    const { error } = await admin.from(CONVERSATIONS_TABLE).upsert(
-      {
+    const findOwner = async () => {
+      const { data, error } = await admin
+        .from(CONVERSATIONS_TABLE)
+        .select("user_id")
+        .eq("id", conversationId)
+        .maybeSingle<{ user_id: string }>();
+
+      if (error) {
+        throw error;
+      }
+
+      return data?.user_id ?? null;
+    };
+
+    let owner = await findOwner();
+
+    if (!owner) {
+      // A plain insert: it can never change the owner of an existing row.
+      const { error } = await admin.from(CONVERSATIONS_TABLE).insert({
         id: conversationId,
         user_id: input.userId,
         title: input.title ?? "New chat",
-      },
-      { onConflict: "id" },
-    );
+      });
 
-    if (error) {
-      logError("chatPersistence.ensureConversation", error, { conversationId, userId: input.userId });
-      throw error;
+      if (!error) {
+        return conversationId;
+      }
+
+      if (error.code !== UNIQUE_VIOLATION) {
+        throw error;
+      }
+
+      owner = await findOwner();
+    }
+
+    if (owner !== input.userId) {
+      throw new ConversationAccessError();
     }
 
     return conversationId;
@@ -93,8 +119,9 @@ class ChatPersistenceService {
       tool_invocations: input.toolInvocations ?? null,
     });
 
-    if (error) {
-      logError("chatPersistence.storeMessage", error, { conversationId: input.conversationId, userId: input.userId });
+    // A duplicate id means the message is already saved (for example on regenerate).
+    if (error && error.code !== UNIQUE_VIOLATION) {
+      logError("chatPersistence.storeMessage", error, { conversationId: input.conversationId });
       throw error;
     }
 
@@ -105,7 +132,7 @@ class ChatPersistenceService {
       .eq("user_id", input.userId);
 
     if (updateError) {
-      logError("chatPersistence.updateConversation", updateError, { conversationId: input.conversationId, userId: input.userId });
+      logError("chatPersistence.updateConversation", updateError, { conversationId: input.conversationId });
       throw updateError;
     }
   }

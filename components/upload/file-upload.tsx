@@ -127,6 +127,7 @@ export function FileUpload({
   useEffect(() => {
     let isMounted = true;
 
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- state is set after the fetch resolves
     void loadFiles()
       .catch((loadError: unknown) => {
         if (isMounted) {
@@ -191,14 +192,6 @@ export function FileUpload({
 
       const payload = (await response.json()) as ApiError | FileUploadResponse;
 
-      console.error("[FileUpload.handleFileChange] upload response", {
-        ok: response.ok,
-        status: response.status,
-        fileId: isFileUploadResponse(payload) ? payload.file.id : null,
-        fileName: isFileUploadResponse(payload) ? payload.file.name : null,
-        payload,
-      });
-
       if (!response.ok) {
         throw new Error(getErrorText(payload));
       }
@@ -209,12 +202,6 @@ export function FileUpload({
 
       setFiles((current) => [payload.file, ...current.filter((item) => item.id !== payload.file.id)]);
       setStatus(payload.message ?? `${file.name} uploaded successfully.`);
-      console.error("[FileUpload.handleFileChange] onUploadComplete", {
-        fileId: payload.file.id,
-        fileName: payload.file.name,
-        bucket: payload.file.bucket,
-        path: payload.file.path,
-      });
       onUploadComplete?.(payload.file);
       setIsMenuOpen(true);
     } catch (uploadError) {

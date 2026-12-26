@@ -7,7 +7,7 @@ import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
 
 import { Button } from "@/components/ui/button";
-import { cn, getErrorMessage } from "@/lib/utils";
+import { cn, logError } from "@/lib/utils";
 
 function CodeBlock({
   className,
@@ -27,7 +27,7 @@ function CodeBlock({
       window.setTimeout(() => setCopied(false), 1200);
     } catch (error) {
       setCopied(false);
-      console.error("Unable to copy code block", getErrorMessage(error));
+      logError("markdown.copyCode", error);
     }
   };
 

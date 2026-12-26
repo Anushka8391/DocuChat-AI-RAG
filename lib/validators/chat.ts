@@ -1,4 +1,7 @@
+import { isAllowedChatModel } from "@/lib/models";
 import type { ChatMessage, ChatRequestBody, UploadedFileMetadata } from "@/types";
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const VALID_ROLES = new Set<ChatMessage["role"]>([
   "system",
@@ -59,8 +62,9 @@ export function isChatRequestBody(value: unknown): value is ChatRequestBody {
 
   return (
     (hasMessages || hasMessage) &&
-    (candidate.conversationId === undefined || typeof candidate.conversationId === "string") &&
-    (candidate.model === undefined || typeof candidate.model === "string") &&
+    (candidate.conversationId === undefined ||
+      (typeof candidate.conversationId === "string" && UUID_PATTERN.test(candidate.conversationId))) &&
+    (candidate.model === undefined || isAllowedChatModel(candidate.model)) &&
     (candidate.attachedFile === undefined ||
       candidate.attachedFile === null ||
       isUploadedFileMetadata(candidate.attachedFile)) &&

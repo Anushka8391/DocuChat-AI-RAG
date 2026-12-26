@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 
+import { isAllowedChatModel } from "@/lib/models";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
-import { getErrorMessage } from "@/lib/utils";
+import { logError } from "@/lib/utils";
 import { ragService } from "@/services/rag/rag.service";
 import type { ApiError, RagAnswerResult } from "@/types";
 
@@ -23,7 +24,7 @@ function isRagQueryBody(
   return (
     typeof candidate.query === "string" &&
     (candidate.matchCount === undefined || typeof candidate.matchCount === "number") &&
-    (candidate.model === undefined || typeof candidate.model === "string")
+    (candidate.model === undefined || isAllowedChatModel(candidate.model))
   );
 }
 
@@ -49,7 +50,7 @@ export async function POST(request: Request) {
     if (!isRagQueryBody(body)) {
       const payload: ApiError = {
         error: "Invalid query payload.",
-        details: "Expected an object with a `query` string.",
+        details: "Expected an object with a `query` string and an optional supported `model`.",
       };
 
       return NextResponse.json(payload, { status: 400 });
@@ -58,17 +59,16 @@ export async function POST(request: Request) {
     const result: RagAnswerResult = await ragService.answerQuestion({
       userId: user.id,
       query: body.query,
-      matchCount: body.matchCount,
+      matchCount: Math.min(Math.max(Math.trunc(body.matchCount ?? 4), 1), 10),
       model: body.model,
     });
 
     return NextResponse.json(result, { status: 200 });
   } catch (error) {
-    console.error("[api/rag/query POST] retrieval query failed", error);
+    logError("rag-api.query", error);
 
     const payload: ApiError = {
       error: "Unable to run the retrieval query.",
-      details: getErrorMessage(error),
     };
 
     return NextResponse.json(payload, { status: 500 });
