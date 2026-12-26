@@ -17,13 +17,14 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { useChat } from "@/hooks/use-chat";
-import { cn } from "@/lib/utils";
+import { cn, logError } from "@/lib/utils";
 import type { ChatMessage, UploadedFileMetadata } from "@/types";
 
 import { MessageMarkdown } from "./message-markdown";
 
 interface ChatShellProps {
   user: {
+    id: string;
     email: string | null;
     name: string | null;
   };
@@ -451,7 +452,7 @@ export function ChatShell({ user }: ChatShellProps) {
     renameConversation,
     deleteConversation,
     regenerateLastResponse,
-  } = useChat(initialMessages);
+  } = useChat(user.id, initialMessages);
 
   const displayName = useMemo(() => {
     if (user.name?.trim()) {
@@ -517,6 +518,7 @@ export function ChatShell({ user }: ChatShellProps) {
   useEffect(() => {
     // Populate prompt suggestions only on the client to avoid
     // server/client hydration mismatches caused by Math.random.
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- client-only random values
     setVisibleSuggestions(getRandomSuggestions());
   }, []);
 
@@ -671,8 +673,7 @@ export function ChatShell({ user }: ChatShellProps) {
     } catch (err) {
       // Revert preview and surface error
       setAttachedFile(null);
-      // eslint-disable-next-line no-console
-      console.error("File upload failed", err);
+      logError("chatShell.upload", err);
       // Simple alert so the user notices; keep UX changes minimal here.
       // TODO: Replace with in-app toast notification.
       // @ts-expect-error - err may be Error-like

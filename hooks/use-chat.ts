@@ -2,22 +2,19 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import {
+  loadStoredConversations,
+  persistStoredConversations,
+  sanitizeStoredConversations,
+  type StoredConversation,
+} from "@/lib/chat-storage";
 import { logError } from "@/lib/utils";
 import type { ChatConversationSummary, ChatMessage, UploadedFileMetadata } from "@/types";
 
-const STORAGE_KEY = "agentic-rag-chat-store-v3";
-
-interface StoredConversation extends ChatConversationSummary {
-  messages: ChatMessage[];
-}
 
 interface SendMessageOptions {
   attachedFile?: UploadedFileMetadata | null;
   attachedFiles?: UploadedFileMetadata[] | null;
-}
-
-function buildTimestamp(minutesAgo: number = 0) {
-  return new Date(Date.now() - minutesAgo * 60_000).toISOString();
 }
 
 function toSummary(conversation: StoredConversation): ChatConversationSummary {
@@ -27,22 +24,6 @@ function toSummary(conversation: StoredConversation): ChatConversationSummary {
     preview: conversation.preview,
     createdAt: conversation.createdAt,
     updatedAt: conversation.updatedAt,
-  };
-}
-
-function createAssistantMessage(
-  content: string,
-  metadata?: Pick<ChatMessage, "sources" | "usedTools" | "steps" | "attachments">,
-): ChatMessage {
-  return {
-    id: crypto.randomUUID(),
-    role: "assistant",
-    content,
-    createdAt: new Date().toISOString(),
-    sources: metadata?.sources,
-    usedTools: metadata?.usedTools,
-    steps: metadata?.steps,
-    attachments: metadata?.attachments,
   };
 }
 
@@ -63,117 +44,7 @@ function getPreview(messages: ChatMessage[]) {
   return lastMessage.content.replace(/\s+/g, " ").trim().slice(0, 88);
 }
 
-function logAttachmentIds(context: string, attachments?: UploadedFileMetadata[] | null) {
-  console.error(`[${context}] attachments`, {
-    count: attachments?.length ?? 0,
-    ids: attachments?.map((attachment) => attachment.id) ?? [],
-    attachments: attachments ?? [],
-  });
-}
-
-
-const starterConversations: StoredConversation[] = [
-  {
-    id: "starter-ui-refresh",
-    title: "Website UI refresh",
-    preview: "Let’s redesign the AI chat experience with a cleaner layout.",
-    createdAt: buildTimestamp(180),
-    updatedAt: buildTimestamp(150),
-    messages: [
-      {
-        id: crypto.randomUUID(),
-        role: "user",
-        content: "I want a modern AI assistant layout for my website.",
-        createdAt: buildTimestamp(180),
-      },
-      createAssistantMessage(
-        "### Great choice\n\nA strong first version should feel clean, focused, and fast. I recommend a two-column layout with a sticky composer and markdown-ready responses.",
-        {
-          sources: ["Workspace UI kit", "Product prompt"],
-          usedTools: ["memory_search", "code_reasoner"],
-          steps: [
-            "Reviewed the current interface goals.",
-            "Selected a ChatGPT-style structure.",
-            "Prepared the UI for future API integration.",
-          ],
-        },
-      ),
-    ],
-  },
-  {
-    id: "starter-rag-layout",
-    title: "RAG answer layout",
-    preview: "Show sources and reasoning steps for each answer.",
-    createdAt: buildTimestamp(120),
-    updatedAt: buildTimestamp(90),
-    messages: [
-      {
-        id: crypto.randomUUID(),
-        role: "user",
-        content: "How should I present sources in the chat UI?",
-        createdAt: buildTimestamp(120),
-      },
-      createAssistantMessage(
-        "Use a compact **Sources** section directly under each assistant message. Keep it lightweight with small badges or cards.",
-        {
-          sources: ["Conversation context", "Workspace UI kit"],
-          usedTools: ["vector_search"],
-          steps: [
-            "Detected a request about response grounding.",
-            "Mapped it to a compact badge-based UI.",
-          ],
-        },
-      ),
-    ],
-  },
-];
-
-function hasConversationContent(conversation: StoredConversation) {
-  return conversation.messages.some((message) => message.content.trim().length > 0);
-}
-
-function sanitizeStoredConversations(conversations: StoredConversation[]) {
-  return conversations.filter(hasConversationContent);
-}
-
-function loadStoredConversations() {
-  if (typeof window === "undefined") {
-    return starterConversations;
-  }
-
-  try {
-    const stored = window.localStorage.getItem(STORAGE_KEY);
-
-    if (!stored) {
-      return starterConversations;
-    }
-
-    const parsed = JSON.parse(stored) as StoredConversation[];
-
-    if (!Array.isArray(parsed)) {
-      return starterConversations;
-    }
-
-    return sanitizeStoredConversations(parsed);
-  } catch (error) {
-    logError("useChat.loadStoredConversations", error);
-    return starterConversations;
-  }
-}
-
-function persistStoredConversations(conversations: StoredConversation[]) {
-  if (typeof window === "undefined") {
-    return;
-  }
-
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitizeStoredConversations(conversations)));
-  } catch (error) {
-    logError("useChat.persistStoredConversations", error);
-  }
-}
-
-export function useChat(initialMessages: ChatMessage[] = []) {
+export function useChat(userId: string, initialMessages: ChatMessage[] = []) {
   const [conversationId, setConversationId] = useState<string | undefined>();
   const [messages, setMessages] = useState<ChatMessage[]>(initialMessages);
   const [conversations, setConversations] = useState<ChatConversationSummary[]>([]);
@@ -189,7 +60,7 @@ export function useChat(initialMessages: ChatMessage[] = []) {
       setConversations(sanitizedStore.map(toSummary));
 
       if (hasHydratedRef.current) {
-        persistStoredConversations(sanitizedStore);
+        persistStoredConversations(userId, sanitizedStore);
       }
 
       if (typeof activeId !== "undefined") {
@@ -198,7 +69,7 @@ export function useChat(initialMessages: ChatMessage[] = []) {
         setMessages(activeConversation?.messages ?? initialMessages);
       }
     },
-    [initialMessages],
+    [initialMessages, userId],
   );
 
   const upsertConversation = useCallback(
@@ -216,19 +87,21 @@ export function useChat(initialMessages: ChatMessage[] = []) {
   );
 
   useEffect(() => {
-    const loaded = loadStoredConversations();
+    const loaded = loadStoredConversations(userId);
     hasHydratedRef.current = true;
     storeRef.current = loaded;
+    // localStorage is only readable after mount, so this cannot run during render.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setConversations(loaded.map(toSummary));
     setConversationId(undefined);
     setMessages(initialMessages);
-  }, [initialMessages]);
+  }, [initialMessages, userId]);
 
   const refreshConversations = useCallback(async () => {
-    const loaded = loadStoredConversations();
+    const loaded = loadStoredConversations(userId);
     syncStore(loaded, conversationId);
     return loaded.map(toSummary);
-  }, [conversationId, syncStore]);
+  }, [conversationId, syncStore, userId]);
 
   const loadConversation = useCallback(
     (nextConversationId: string) => {
@@ -251,12 +124,12 @@ export function useChat(initialMessages: ChatMessage[] = []) {
     setConversations(sanitizedStore.map(toSummary));
 
     if (hasHydratedRef.current) {
-      persistStoredConversations(sanitizedStore);
+      persistStoredConversations(userId, sanitizedStore);
     }
 
     setConversationId(undefined);
     setMessages(initialMessages);
-  }, [initialMessages]);
+  }, [initialMessages, userId]);
 
   const renameConversation = useCallback(
     (targetId: string, title: string) => {
@@ -317,8 +190,6 @@ export function useChat(initialMessages: ChatMessage[] = []) {
       let finalMetadata: Pick<ChatMessage, "sources" | "usedTools" | "steps" | "attachments"> = {};
 
       try {
-        logAttachmentIds("useChat.streamAssistantResponse.request", attachedFiles?.length ? attachedFiles : attachedFile ? [attachedFile] : null);
-
         const res = await fetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -356,7 +227,7 @@ export function useChat(initialMessages: ChatMessage[] = []) {
             try {
               payload = JSON.parse(rawData) as Record<string, unknown>;
             } catch (parseError) {
-              logError("useChat.streamAssistantResponse.parseSse", parseError, { part });
+              logError("useChat.streamAssistantResponse.parseSse", parseError);
               continue;
             }
 
@@ -473,14 +344,6 @@ export function useChat(initialMessages: ChatMessage[] = []) {
           createdAt,
           attachments: options.attachedFile ? [options.attachedFile] : undefined,
         };
-
-        console.error("[useChat.sendMessage] prepared message", {
-          conversationId: activeConversation.id,
-          messageId: userMessage.id,
-          attachmentIds: options.attachedFiles?.map((attachment) => attachment.id) ??
-            (options.attachedFile ? [options.attachedFile.id] : []),
-          attachments: options.attachedFiles?.length ? options.attachedFiles : options.attachedFile ? [options.attachedFile] : [],
-        });
 
         const nextMessages = [...activeConversation.messages, userMessage];
         const titledConversation = {

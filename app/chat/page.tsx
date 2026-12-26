@@ -32,7 +32,10 @@ export default async function ChatPage() {
 
   return (
     <ChatShell
+      // A new key per account drops the previous user's in-memory chat state.
+      key={user?.id ?? "guest"}
       user={{
+        id: user?.id ?? "guest",
         email: user?.email ?? "guest@local.dev",
         name: getDisplayName(user?.user_metadata) ?? "Guest User",
       }}
