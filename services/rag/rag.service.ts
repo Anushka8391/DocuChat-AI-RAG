@@ -1,18 +1,17 @@
 import { SupabaseVectorStore } from "@langchain/community/vectorstores/supabase";
-import { ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings } from "@langchain/google-genai";
 import { RecursiveCharacterTextSplitter } from "@langchain/textsplitters";
 
-
 import { env } from "@/lib/env";
+import { createChatModel } from "@/lib/gemini/chat-model";
+import { GeminiEmbeddings } from "@/lib/gemini/embeddings";
+import { resolveChatModel } from "@/lib/models";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
-import { getErrorMessage, logError } from "@/lib/utils";
+import { logError } from "@/lib/utils";
 import type { RagAnswerResult, RagIndexInput, RagIndexResult, RagMatch, RagQueryInput } from "@/types";
 
 const STORAGE_BUCKET_NAME = "knowledge-files";
 const VECTOR_TABLE_NAME = "documents";
 const VECTOR_QUERY_NAME = "match_documents";
-const DEFAULT_EMBEDDING_MODEL = "text-embedding-004";
-const DEFAULT_CHAT_MODEL = "gemini-2.5-flash";
 
 function cosineSimilarity(left: number[], right: number[]) {
   if (!left.length || left.length !== right.length) {
@@ -99,50 +98,32 @@ export class LangChainRagService {
     chunkOverlap: 200,
   });
 
-  private getApiKey() {
-    return env.OPENAI_API_KEY;
-  }
+  private requireApiKey() {
+    if (!env.GEMINI_API_KEY) {
+      throw new Error("Missing `GEMINI_API_KEY` in `.env.local`.");
+    }
 
-  private getChatModelName(requestedModel?: string) {
-    const candidate = requestedModel ?? env.OPENAI_MODEL;
-    return candidate.startsWith("gemini") ? candidate : DEFAULT_CHAT_MODEL;
+    return env.GEMINI_API_KEY;
   }
 
   private createEmbeddings() {
-    const apiKey = this.getApiKey();
-
-    if (!apiKey) {
-      throw new Error("Missing `GEMINI_API_KEY` (or `OPENAI_API_KEY`) in `.env.local`.");
-    }
-
-    return new GoogleGenerativeAIEmbeddings({
-      apiKey,
-      model: DEFAULT_EMBEDDING_MODEL,
-    });
+    return new GeminiEmbeddings({ apiKey: this.requireApiKey() });
   }
 
   private createChatModel(requestedModel?: string) {
-    const apiKey = this.getApiKey();
-
-    if (!apiKey) {
-      throw new Error("Missing `GEMINI_API_KEY` (or `OPENAI_API_KEY`) in `.env.local`.");
-    }
-
-    return new ChatGoogleGenerativeAI({
-      apiKey,
-      model: this.getChatModelName(requestedModel),
-      temperature: 0.2,
+    return createChatModel({
+      apiKey: this.requireApiKey(),
+      model: resolveChatModel(requestedModel, env.GEMINI_MODEL),
     });
   }
 
-  private async getVectorStore(filter?: Record<string, unknown>) {
-    const client = createSupabaseAdminClient();
-
+  // The filter is passed per search only: SupabaseVectorStore throws if it is also
+  // set on the store itself.
+  private async getVectorStore() {
     return SupabaseVectorStore.fromExistingIndex(this.createEmbeddings(), {
-      client,
+      client: createSupabaseAdminClient(),
       tableName: VECTOR_TABLE_NAME,
       queryName: VECTOR_QUERY_NAME,
-      filter,
     });
   }
 
@@ -177,7 +158,7 @@ export class LangChainRagService {
         .sort((left, right) => right.score - left.score)
         .slice(0, input.limit ?? 4);
     } catch (error) {
-      logError("rag.selectRelevantTextChunks.embeddingFallback", error, { query: input.query });
+      logError("rag.selectRelevantTextChunks.embeddingFallback", error);
       const ranked = rankChunksByQueryTerms(
         docs.map((doc) => ({
           pageContent: doc.pageContent,
@@ -221,6 +202,7 @@ export class LangChainRagService {
         matches,
       };
     } catch (error) {
+      logError("rag.generateAnswerFromMatches", error);
       const fallback = matches
         .map(
           (match, index) =>
@@ -232,7 +214,7 @@ export class LangChainRagService {
         answer:
           `I found relevant context, but the model call failed. Review these retrieved chunks:\n\n${fallback}`,
         matches,
-        warning: getErrorMessage(error),
+        warning: "The language model request failed.",
       };
     }
   }
@@ -251,7 +233,8 @@ export class LangChainRagService {
     if (input.storagePath.toLowerCase().endsWith(".pdf")) {
       const buffer = Buffer.from(await data.arrayBuffer());
 
-      const pdfModule = await import("pdf-parse");
+      // Not "pdf-parse": its entry file tries to read a test PDF once bundled.
+      const pdfModule = await import("pdf-parse/lib/pdf-parse.js");
       const pdfParse = pdfModule.default;
 
       const pdf = await pdfParse(buffer);
@@ -286,16 +269,9 @@ export class LangChainRagService {
     const vectorStore = await this.getVectorStore();
     const ids = docs.map((_, index) => `${input.fileId}-${index}`);
 
-    // DEBUG
-    const embeddings = this.createEmbeddings();
-    const vector = await embeddings.embedQuery("hello world");
-
-    console.log("Embedding length:", vector.length);
-    console.log("First 5 values:", vector.slice(0, 5));
-
     await vectorStore.addDocuments(docs, { ids });
 
-    return { 
+    return {
       fileId: input.fileId,
       chunkCount: docs.length,
       message: `${input.fileName} indexed into ${docs.length} chunks.`,
@@ -307,7 +283,7 @@ export class LangChainRagService {
       userId: input.userId,
       ...(input.fileId ? { fileId: input.fileId } : {}),
     };
-    const vectorStore = await this.getVectorStore(filter);
+    const vectorStore = await this.getVectorStore();
     const queryText = input.fileName ? `${input.query}\nAttached file: ${input.fileName}` : input.query;
     const queryEmbedding = await this.createEmbeddings().embedQuery(queryText);
     const matches = (await vectorStore.similaritySearchVectorWithScore(
@@ -340,17 +316,7 @@ export class LangChainRagService {
           warning: "The attached document has not been indexed yet.",
         };
       } catch (error) {
-        console.error("[rag.answerQuestionFromFile] indexed retrieval failed", error, {
-          fileId: input.fileId,
-          userId: input.userId,
-          storagePath: input.storagePath,
-          bucketName: input.bucketName ?? STORAGE_BUCKET_NAME,
-        });
-
-        logError("rag.answerQuestionFromFile.indexedRetrievalFallback", error, {
-          fileId: input.fileId,
-          userId: input.userId,
-        });
+        logError("rag.answerQuestionFromFile.indexedRetrieval", error, { fileId: input.fileId });
       }
 
       return {

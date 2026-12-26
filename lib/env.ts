@@ -10,10 +10,11 @@ function getEnvValue(name: keyof NodeJS.ProcessEnv, fallback = "") {
       return process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? fallback;
     case "SUPABASE_SERVICE_ROLE_KEY":
       return process.env.SUPABASE_SERVICE_ROLE_KEY ?? fallback;
-    case "OPENAI_API_KEY":
-      return process.env.OPENAI_API_KEY ?? process.env.GEMINI_API_KEY ?? fallback;
-    case "OPENAI_MODEL":
-      return process.env.OPENAI_MODEL ?? process.env.GEMINI_MODEL ?? fallback;
+    // The OPENAI_* names are legacy fallbacks from earlier deployments.
+    case "GEMINI_API_KEY":
+      return process.env.GEMINI_API_KEY ?? process.env.OPENAI_API_KEY ?? fallback;
+    case "GEMINI_MODEL":
+      return process.env.GEMINI_MODEL ?? process.env.OPENAI_MODEL ?? fallback;
     default:
       return fallback;
   }
@@ -47,8 +48,8 @@ export const env = {
   NEXT_PUBLIC_SUPABASE_URL: getEnvValue("NEXT_PUBLIC_SUPABASE_URL"),
   NEXT_PUBLIC_SUPABASE_ANON_KEY: getEnvValue("NEXT_PUBLIC_SUPABASE_ANON_KEY"),
   SUPABASE_SERVICE_ROLE_KEY: getEnvValue("SUPABASE_SERVICE_ROLE_KEY"),
-  OPENAI_API_KEY: getEnvValue("OPENAI_API_KEY"),
-  OPENAI_MODEL: getEnvValue("OPENAI_MODEL", "gpt-4o-mini"),
+  GEMINI_API_KEY: getEnvValue("GEMINI_API_KEY"),
+  GEMINI_MODEL: getEnvValue("GEMINI_MODEL"),
 } as const;
 
 export const isProduction = env.NODE_ENV === "production";

@@ -1,49 +1,22 @@
 import { randomUUID } from "node:crypto";
 
-import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
+import { InMemoryChatMessageHistory } from "@langchain/core/chat_history";
+import { AIMessage, HumanMessage } from "@langchain/core/messages";
 import { ChatPromptTemplate } from "@langchain/core/prompts";
 import { AgentExecutor, createToolCallingAgent } from "langchain/agents";
 
 import { env } from "@/lib/env";
+import { createChatModel } from "@/lib/gemini/chat-model";
+import { resolveChatModel } from "@/lib/models";
 import { logError } from "@/lib/utils";
 import type { AgentRunResult, AgentStructuredResponse, AgentToolInvocation } from "@/types/agent";
 import type { ChatMessage } from "@/types/chat";
 import type { UploadedFileMetadata } from "@/types/file";
 
-import { agentChatMemory } from "./chat-memory.service";
+import { buildSystemPrompt, extractOutputText } from "./prompt";
 import { createAgentTools } from "./tool-registry.service";
 
-const DEFAULT_CHAT_MODEL = "gemini-2.5-flash";
 const MAX_CONTEXT_MESSAGES = 10;
-
-const AGENT_SYSTEM_PROMPT = `You are a polished AI assistant with tool calling.
-
-Available tools:
-- retrieval_search: use this when the answer should be grounded in uploaded documents.
-- calculator: use this for arithmetic or numeric reasoning.
-- current_datetime: use this for current date, time, weekday, month, year, and other time-sensitive requests.
-- weather_lookup: use this for current weather or today's forecast when the user provides a location.
-
-Style rules:
-- Write with the quality bar of ChatGPT or Gemini: clear, natural, confident, and helpful.
-- Lead with the answer. Add brief supporting detail only when it improves usefulness.
-- Do not mention internal tools, hidden reasoning, JSON formatting, or implementation details unless the user explicitly asks.
-- If an attached file is provided, treat it as the primary context.
-- If the user asks to describe or summarize a file, give the useful content, not metadata only.
-- Use markdown only when it improves readability.
-- If the user asks for weather without a location, ask a short follow-up question for the city or place.
-
-Execution rules:
-1. Decide yourself whether a tool is needed.
-2. Use retrieval_search for file-based questions.
-3. If an attached file is provided, use retrieval_search before answering.
-4. Use calculator for computations.
-5. Use current_datetime for current date or time requests.
-6. Use weather_lookup for weather requests with a specified location.
-7. If no tool is needed, answer directly.
-8. Return ONLY valid JSON with this structure:
-{{"answer":"string","reasoning":"short string","sources":["source names"],"usedTools":["tool names"]}}
-9. Do not wrap the JSON in markdown fences.`;
 
 function getLatestUserMessage(messages: ChatMessage[]) {
   return [...messages].reverse().find((message) => message.role === "user") ?? null;
@@ -93,14 +66,19 @@ function buildAgentInput(message: string, attachedFile?: UploadedFileMetadata | 
   ].join("\n");
 }
 
-function logAttachedFile(context: string, attachedFile?: UploadedFileMetadata | null) {
-  console.error(`[${context}] attached file`, {
-    id: attachedFile?.id ?? null,
-    name: attachedFile?.name ?? null,
-    bucket: attachedFile?.bucket ?? null,
-    path: attachedFile?.path ?? null,
-    downloadUrl: attachedFile?.downloadUrl ?? null,
-  });
+// Built per request, so no history is shared between users or requests.
+async function buildHistory(messages: ChatMessage[]) {
+  const history = new InMemoryChatMessageHistory();
+
+  for (const message of messages) {
+    if (message.role === "user") {
+      await history.addMessage(new HumanMessage(message.content));
+    } else if (message.role === "assistant") {
+      await history.addMessage(new AIMessage(message.content));
+    }
+  }
+
+  return history;
 }
 
 function extractJsonBlock(value: string) {
@@ -172,7 +150,7 @@ function parseStructuredResponse(
             : fallbackUsedTools,
       };
     } catch (error) {
-      logError("langchain.parseStructuredResponse", error, { rawOutput });
+      logError("langchain.parseStructuredResponse", error);
     }
   }
 
@@ -186,13 +164,8 @@ function parseStructuredResponse(
 
 class LangChainToolAgentService {
   private createPrompt(userSystemPrompt?: string | null) {
-    const normalizedUserPrompt = userSystemPrompt?.trim();
-    const systemPrompt = normalizedUserPrompt
-      ? `${AGENT_SYSTEM_PROMPT}\n\nUser custom instructions:\n${normalizedUserPrompt}\n\nFollow these custom instructions unless the user explicitly overrides them in the current message.`
-      : AGENT_SYSTEM_PROMPT;
-
     return ChatPromptTemplate.fromMessages([
-      ["system", systemPrompt],
+      ["system", buildSystemPrompt(userSystemPrompt)],
       ["placeholder", "{chat_history}"],
       ["human", "{input}"],
       ["placeholder", "{agent_scratchpad}"],
@@ -200,18 +173,13 @@ class LangChainToolAgentService {
   }
 
   private createModel(requestedModel?: string) {
-    const apiKey = env.OPENAI_API_KEY;
-
-    if (!apiKey) {
-      throw new Error("Missing `GEMINI_API_KEY` (or `OPENAI_API_KEY`) in `.env.local`.");
+    if (!env.GEMINI_API_KEY) {
+      throw new Error("Missing `GEMINI_API_KEY` in `.env.local`.");
     }
 
-    const modelName = requestedModel ?? env.OPENAI_MODEL;
-
-    return new ChatGoogleGenerativeAI({
-      apiKey,
-      model: modelName.startsWith("gemini") ? modelName : DEFAULT_CHAT_MODEL,
-      temperature: 0.2,
+    return createChatModel({
+      apiKey: env.GEMINI_API_KEY,
+      model: resolveChatModel(requestedModel, env.GEMINI_MODEL),
     });
   }
 
@@ -226,15 +194,6 @@ class LangChainToolAgentService {
     const conversationId = input.conversationId ?? randomUUID();
     const latestUserMessage = getLatestUserMessage(input.messages);
 
-    logAttachedFile("langchain.run.input", input.attachedFile);
-    console.error("[langchain.run] incoming message", {
-      conversationId,
-      userId: input.userId,
-      model: input.model ?? null,
-      latestUserMessageId: latestUserMessage?.id ?? null,
-      latestUserAttachmentIds: latestUserMessage?.attachments?.map((attachment) => attachment.id) ?? [],
-    });
-
     if (!latestUserMessage) {
       return {
         conversationId,
@@ -248,10 +207,7 @@ class LangChainToolAgentService {
       };
     }
 
-    const history = await agentChatMemory.prepareHistory(
-      conversationId,
-      getHistoryMessages(input.messages),
-    );
+    const history = await buildHistory(getHistoryMessages(input.messages));
 
     const tools = createAgentTools({
       userId: input.userId,
@@ -281,20 +237,8 @@ class LangChainToolAgentService {
       intermediateSteps?: unknown;
     };
 
-    console.error("[langchain.run] executor result", {
-      conversationId,
-      outputPreview: String(result.output ?? "").slice(0, 300),
-      intermediateStepCount: Array.isArray(result.intermediateSteps) ? result.intermediateSteps.length : 0,
-    });
-
     const toolInvocations = extractToolInvocations(result.intermediateSteps);
-    const response = parseStructuredResponse(String(result.output ?? ""), toolInvocations);
-
-    await agentChatMemory.appendExchange(
-      conversationId,
-      latestUserMessage.content,
-      response.answer,
-    );
+    const response = parseStructuredResponse(extractOutputText(result.output), toolInvocations);
 
     return {
       conversationId,
